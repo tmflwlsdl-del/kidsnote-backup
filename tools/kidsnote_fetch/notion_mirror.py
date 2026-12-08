@@ -683,6 +683,22 @@ class NotionMirror:
         self._prop_title: str | None = None
         self._prop_report_id: str | None = None
         self._prop_date: str | None = None
+        self._prop_child: str | None = None
+        self.child_name: str = ""
+
+    @staticmethod
+    def _child_label(name: Any) -> str:
+        """Return the short name used by the Notion `아이` select property."""
+        value = str(name or "").strip()
+        if value == "공통":
+            return value
+        for label in ("하린", "하민"):
+            if label in value:
+                return label
+        return _given_name(value) or value
+
+    def set_child_name(self, name: Any) -> None:
+        self.child_name = self._child_label(name)
 
     def _dashboard_started(self) -> None:
         """Stamp start time at the entry of each publish_X dashboard
@@ -771,7 +787,7 @@ class NotionMirror:
         )
 
     def _resolve_schema(self) -> None:
-        """Discover the title / number / date property names from the live DB."""
+        """Discover the title / number / date / child property names from the live DB."""
         if self._prop_report_id is not None:
             return  # already resolved
         # First, sanity-check the id format and auto-recover from the
@@ -807,6 +823,7 @@ class NotionMirror:
         self._prop_title = pick(TITLE_NAME_CANDIDATES, "title")
         self._prop_report_id = pick(REPORT_ID_NAME_CANDIDATES, "number")
         self._prop_date = pick(DATE_NAME_CANDIDATES, "date")
+        self._prop_child = "아이" if props.get("아이", {}).get("type") == "select" else None
 
         if not self._prop_title:
             raise RuntimeError("DB has no title property (every Notion DB has one - check the DB).")
@@ -815,9 +832,11 @@ class NotionMirror:
                 "DB is missing a Number property for `Report ID`. "
                 "Add a Number column named 'Report ID' (or 'Report ID' / '리포트 ID')."
             )
+        if not self._prop_child:
+            raise RuntimeError("DB is missing the Select property `아이`. Add it before syncing multiple children.")
         _LOGGER.info(
-            "Notion DB schema resolved: title=%r, number=%r, date=%r",
-            self._prop_title, self._prop_report_id, self._prop_date,
+            "Notion DB schema resolved: title=%r, number=%r, date=%r, child=%r",
+            self._prop_title, self._prop_report_id, self._prop_date, self._prop_child,
         )
 
     # ----------------------------------------------------------- internals
@@ -831,19 +850,19 @@ class NotionMirror:
 
     # ----------------------------------------------------------- dedup
 
-    def existing_report_ids(self) -> set[int]:
-        """Walk the whole database once, return every existing `Report ID`."""
+    def existing_report_ids(self) -> set[tuple[str, str, int]]:
+        """Walk the database once, returning `(child, type, KidsNote ID)` keys."""
         return set(self.existing_report_page_map().keys())
 
-    def existing_report_page_map(self) -> dict[int, str]:
-        """Map every existing `Report ID` to its Notion page id.
+    def existing_report_page_map(self) -> dict[tuple[str, str, int], str]:
+        """Map `(child, item type, KidsNote ID)` to its Notion page id.
 
-        Used by --force-refresh to archive prior versions of each
-        report before publishing the new prompt-style callouts.
+        Older pages with an empty `아이` value are backfilled once. Notice
+        pages use `공통`; child reports and albums use the selected child.
         """
         self._resolve_schema()
-        assert self._prop_report_id is not None
-        out: dict[int, str] = {}
+        assert self._prop_report_id is not None and self._prop_child is not None
+        out: dict[tuple[str, str, int], str] = {}
         cursor: str | None = None
         while True:
             body: dict[str, Any] = {"page_size": 100}
@@ -871,19 +890,55 @@ class NotionMirror:
                 # reports never archives the dashboards.
                 if rid_int < 0:
                     continue
-                out[rid_int] = page["id"]
+                title_prop = props.get(self._prop_title or "") or {}
+                title_parts = title_prop.get("title") or []
+                title = "".join(
+                    part.get("plain_text")
+                    or (part.get("text") or {}).get("content", "")
+                    for part in title_parts
+                )
+                if title.startswith("_1 ") or "공지:" in title:
+                    item_type = "notice"
+                elif title.startswith("_3 ") or "앨범:" in title:
+                    item_type = "album"
+                elif title.startswith("_2 ") or "알림장:" in title:
+                    item_type = "report"
+                else:
+                    item_type = "record"
+
+                child_prop = props.get(self._prop_child) or {}
+                child_value = (child_prop.get("select") or {}).get("name") or ""
+                if not child_value:
+                    child_value = "공통" if item_type == "notice" else self.child_name
+                    if child_value:
+                        patch = self.session.patch(
+                            f"{NOTION_API}/pages/{page['id']}",
+                            headers=self._headers(),
+                            json={self._prop_child: {"select": {"name": child_value}}},
+                            timeout=self.timeout,
+                        )
+                        patch.raise_for_status()
+                if child_value:
+                    out[(child_value, item_type, rid_int)] = page["id"]
             if not data.get("has_more"):
                 break
             cursor = data.get("next_cursor")
         return out
 
-    def archive_by_report_id(self, report_id: int, page_map: dict[int, str]) -> bool:
-        """Archive the existing Notion page for `report_id` if one exists.
+    def archive_by_report_id(
+        self,
+        report_id: int,
+        page_map: dict[tuple[str, str, int], str],
+        *,
+        child_name: str,
+        item_type: str,
+    ) -> bool:
+        """Archive one child/type-specific page if it exists.
 
         Returns True when a page was archived. Idempotent — safe to call
         for IDs not yet in the DB.
         """
-        page_id = page_map.pop(report_id, None)
+        page_id = page_map.pop((child_name, item_type, report_id), None)
         if not page_id:
             return False
         self._archive_page(page_id)
@@ -2527,6 +2582,9 @@ class NotionMirror:
             self._prop_title: {"title": [{"text": {"content": title[:200]}}]},
             self._prop_report_id: {"number": report_id},
         }
+        child_label = self._child_label(report.get("child_name")) or self.child_name
+        if self._prop_child and child_label:
+            properties[self._prop_child] = {"select": {"name": child_label}}
         if date_str and self._prop_date:
             try:
                 d = datetime.fromisoformat(date_str[:10]).date().isoformat()
@@ -2572,6 +2630,7 @@ class NotionMirror:
         date_str: str,
         meta_bits: list[str],
         comment_kind: str | None = None,  # "notices" / "albums"; None = skip comments
+        child_name: str | None = None,
     ) -> dict[str, Any]:
         """Generic publisher for items with the same shape as reports
         (notices, albums): title/content/author/attached_images/video/files.
@@ -2733,6 +2792,9 @@ class NotionMirror:
             self._prop_title: {"title": [{"text": {"content": title[:200]}}]},
             self._prop_report_id: {"number": item_id},
         }
+        child_label = self._child_label(child_name) if child_name else self.child_name
+        if self._prop_child and child_label:
+            properties[self._prop_child] = {"select": {"name": child_label}}
         if date_str and self._prop_date:
             try:
                 d = datetime.fromisoformat(date_str[:10]).date().isoformat()
@@ -2792,6 +2854,7 @@ class NotionMirror:
             notice, kidsnote_sess,
             title=title, item_id=notice_id, date_str=date_str,
             meta_bits=meta_bits, comment_kind="notices",
+            child_name=("공통" if notice.get("is_center_notice", True) else self.child_name),
         )
 
     def publish_album(
@@ -2818,7 +2881,7 @@ class NotionMirror:
         return self._publish_simple_item(
             album, kidsnote_sess,
             title=title, item_id=album_id, date_str=date_str,
-            meta_bits=meta_bits, comment_kind="albums",
+            meta_bits=meta_bits, comment_kind="albums", child_name=self.child_name,
         )
 
     # ----------------------------------------------------------- daily menu publish

@@ -52,11 +52,9 @@ on:
       # and re-dispatch manually each time. Single source of truth via
       # secret keeps cron and manual dispatch in sync without surprise.
       #
-      # Per-fork: ``KIDSNOTE_CHILD_NAME`` = name substring (e.g. "하린").
-      # Multi-child in ONE fork: also set ``KIDSNOTE_CHILD_NAME_2``,
-      # ``KIDSNOTE_CHILD_NAME_3`` etc with matching session/db slots.
-      # See README "자녀가 여러 명일 때" section for the recommended
-      # one-fork-per-child layout (parallel runs, ~2× faster).
+      # In this fork, set ``KIDSNOTE_CHILD_NAME`` and
+      # ``KIDSNOTE_CHILD_NAME_2``. Both children are synced sequentially
+      # into the same Notion database and distinguished by its `아이` field.
 
       # ---- AI master toggle: secret/variable AI_FEATURES (only) ----
       # The AI master toggle lives ONLY in repo Secrets/Variables now —
@@ -85,18 +83,21 @@ on:
   # Auto-resume: a 1-year backfill can take 18-30 hours of compute,
   # but a GitHub-hosted runner caps a single job at 6 hours. Without
   # cron, the user would have to manually re-trigger after every cap.
-  # With this schedule the workflow self-resumes every 4 hours; the
-  # script tracks elapsed time and exits cleanly at 5h30m so the next
+  # With this schedule the workflow self-resumes every 12 hours; each
+  # child pass tracks elapsed time and exits cleanly near its 5h15m budget so the next
   # cron run can pick up via dedup. Once the backup is complete each
   # cron run finishes in ~1-2 minutes (no new alimnotas to process).
-  # 2026-05-25: cron interval widened 4h → 6h. Each cycle does ~5h work
+  # 2026-12-08: one job syncs both children sequentially, so the interval
+  # is 12h to give the two passes room to finish without a queue.
+  # Each child pass has a 4h45 publish budget and dashboard reserve.
+  # 2026-05-25: cron interval widened 4h → 6h. Each cycle did ~5h work
   # (publish loop + dashboards within the 6h GHA cap). At 4h interval,
   # consecutive cycles queued up and the older ones got auto-cancelled —
   # losing in-flight Notion commits and confusing operators ("backup
-  # stopped at date X"). At 6h interval, each cycle has time to drain
+  # stopped at date X"). At 6h interval, each cycle had time to drain
   # before the next one fires.
   schedule:
-    - cron: "15 */6 * * *"
+    - cron: "15 0,12 * * *"
 
 permissions:
   contents: read
@@ -211,6 +212,7 @@ jobs:
           # ``on`` (= DISABLE=false) so the AI on path lights up all 4
           # dashboards out of the box.
           KIDSNOTE_CHILD_NAME: ${{ secrets.KIDSNOTE_CHILD_NAME || vars.KIDSNOTE_CHILD_NAME || '' }}
+          KIDSNOTE_CHILD_NAME_2: ${{ secrets.KIDSNOTE_CHILD_NAME_2 || vars.KIDSNOTE_CHILD_NAME_2 || '' }}
           DISABLE_ALL_LLM: ${{ steps.ai.outputs.value == 'on' && 'false' || 'true' }}
           DISABLE_GROWTH_STORY: ${{ (secrets.GROWTH_STORY || vars.GROWTH_STORY) == 'off' && 'true' || 'false' }}
           DISABLE_MILESTONES: ${{ (secrets.MILESTONES || vars.MILESTONES) == 'off' && 'true' || 'false' }}
@@ -218,17 +220,24 @@ jobs:
           DISABLE_TEACHER_THANKS: ${{ (secrets.TEACHER_THANKS || vars.TEACHER_THANKS) == 'off' && 'true' || 'false' }}
         run: |
           set -eu
-          ARGS=( "--auth-mode" "session-cookie-env" "--publish-to-notion" "--no-local-save" )
+          BASE_ARGS=( "--auth-mode" "session-cookie-env" "--publish-to-notion" "--no-local-save" "--no-menus" )
           if [ -n "${{ inputs.limit }}" ]; then
-            ARGS+=( "--limit" "${{ inputs.limit }}" )
+            BASE_ARGS+=( "--limit" "${{ inputs.limit }}" )
           fi
           if [ "${{ inputs.monthly_sample }}" = "on" ]; then
-            ARGS+=( "--monthly-sample" )
+            BASE_ARGS+=( "--monthly-sample" )
           fi
           if [ "${{ inputs.force_refresh }}" = "on" ]; then
-            ARGS+=( "--force-refresh" )
+            BASE_ARGS+=( "--force-refresh" )
           fi
-          python tools/kidsnote_fetch/fetch.py "${ARGS[@]}"
+          if [ -z "$KIDSNOTE_CHILD_NAME" ] || [ -z "$KIDSNOTE_CHILD_NAME_2" ]; then
+            echo "::error::Set KIDSNOTE_CHILD_NAME and KIDSNOTE_CHILD_NAME_2 to sync both children."
+            exit 1
+          fi
+          for CHILD_NAME in "$KIDSNOTE_CHILD_NAME" "$KIDSNOTE_CHILD_NAME_2"; do
+            ARGS=( "${BASE_ARGS[@]}" "--child-name" "$CHILD_NAME" )
+            python tools/kidsnote_fetch/fetch.py "${ARGS[@]}"
+          done
 
       - name: Verify required secrets were present
         if: failure()
@@ -236,8 +245,10 @@ jobs:
           KIDSNOTE_SESSION_COOKIE: ${{ secrets.KIDSNOTE_SESSION_COOKIE }}
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           NOTION_DATABASE_ID: ${{ secrets.NOTION_DATABASE_ID }}
+          KIDSNOTE_CHILD_NAME: ${{ secrets.KIDSNOTE_CHILD_NAME || vars.KIDSNOTE_CHILD_NAME || '' }}
+          KIDSNOTE_CHILD_NAME_2: ${{ secrets.KIDSNOTE_CHILD_NAME_2 || vars.KIDSNOTE_CHILD_NAME_2 || '' }}
         run: |
-          for s in KIDSNOTE_SESSION_COOKIE NOTION_TOKEN NOTION_DATABASE_ID; do
+          for s in KIDSNOTE_SESSION_COOKIE NOTION_TOKEN NOTION_DATABASE_ID KIDSNOTE_CHILD_NAME KIDSNOTE_CHILD_NAME_2; do
             if [ -z "${!s:-}" ]; then
               echo "::error::repo secret '$s' is empty or unset"
             fi

@@ -229,7 +229,7 @@ def _fetch_report_detail(
         r.raise_for_status()
         return r.json()
     except Exception as e:
-        _LOGGER.warning("report detail fetch failed for id=%d: %s", report_id, e)
+        _LOGGER.warning("report detail fetch failed: %s", e)
         return None
 
 
@@ -533,8 +533,8 @@ def _pick_child(
     """Resolve which child to mirror from the multi-child profile.
 
     Priority: explicit id > name substring match > 1-based index > children[0].
-    Name match is case-insensitive Korean substring (e.g. ``유주`` matches
-    ``우유주``). Raises SystemExit with the available list if nothing matches —
+    Name match is case-insensitive Korean substring (e.g. a given name matches
+    a full Korean name). Errors avoid printing names or IDs into action logs —
     that's nearly always more helpful than silently defaulting to children[0],
     which was the original cause of the "I selected the second child in the
     web UI but got the first child's data" bug report.
@@ -544,22 +544,18 @@ def _pick_child(
     if child_id is not None:
         match = next((c for c in children if c.get("id") == child_id), None)
         if match is None:
-            avail = ", ".join(f"{c.get('id')}={c.get('name')}" for c in children)
-            sys.exit(f"--child-id {child_id} not in your profile. Available: {avail}")
+            sys.exit(f"--child-id was not found in the profile ({len(children)} children available).")
         return match
     if child_name:
         needle = child_name.strip().lower()
         matches = [c for c in children if needle in (c.get("name") or "").lower()]
         if len(matches) == 0:
-            avail = ", ".join(f"{c.get('id')}={c.get('name')}" for c in children)
             sys.exit(
-                f"--child-name {child_name!r} matched no child. Available: {avail}"
+                f"--child-name matched no child among {len(children)} available. Check the configured name."
             )
         if len(matches) > 1:
-            avail = ", ".join(f"{c.get('id')}={c.get('name')}" for c in matches)
             sys.exit(
-                f"--child-name {child_name!r} ambiguous ({len(matches)} matches): "
-                f"{avail}. Use --child-id instead for an exact pick."
+                f"--child-name matched multiple children ({len(matches)}). Use a more specific name or --child-id."
             )
         return matches[0]
     if child_index is not None:
@@ -698,22 +694,9 @@ def main(argv: list[str] | None = None) -> int:
     disable_all_llm = args.no_llm or _truthy(_resolve_secret(env, "DISABLE_ALL_LLM"))
 
     # ---- Notion mirror setup (if requested) -----
-    # 2026-05-25: multi-child support. Collect (token, db_id) pairs from
-    # numbered secrets so a 2/3/.../N-child account can back up each child
-    # into a separate Notion DB without operator-side child_name input.
-    #
-    # Pairing rules:
-    #   * NOTION_DATABASE_ID         (required, slot 1)
-    #   * NOTION_DATABASE_ID_2 / _3 / ... (optional, slots 2-10)
-    #   * NOTION_TOKEN_<N> reuses NOTION_TOKEN when not provided — most
-    #     setups share one integration token across the workspace.
-    # API child[0] → slot 1, child[1] → slot 2, etc. Operators who need
-    # a different mapping (gender/age order vs API order) can still set
-    # KIDSNOTE_CHILD_NAME_<N> to override per slot.
     mirror = None  # legacy single-mirror reference (kept for one-child path)
-    skip_ids: set[int] = set()
-    page_map: dict[int, str] = {}
-    notion_slots: list[dict[str, Any]] = []  # [{db_id, token, child_name_override}]
+    skip_ids: set[tuple[str, str, int]] = set()
+    page_map: dict[tuple[str, str, int], str] = {}
     if args.publish_to_notion:
         from notion_mirror import NotionMirror  # local module
         token0 = _resolve_secret(env, "NOTION_TOKEN")
@@ -723,29 +706,6 @@ def main(argv: list[str] | None = None) -> int:
                 "NOTION_TOKEN / NOTION_DATABASE_ID missing. "
                 "Set them in .env (local) or as repo secrets (GitHub Actions)."
             )
-        notion_slots.append({
-            "db_id": db_id0,
-            "token": token0,
-            "name_override": _resolve_secret(env, "KIDSNOTE_CHILD_NAME"),
-        })
-        # Slots 2..10 are optional. Stop scanning at the first gap.
-        for slot in range(2, 11):
-            db_n = _resolve_secret(env, f"NOTION_DATABASE_ID_{slot}")
-            if not db_n:
-                break
-            notion_slots.append({
-                "db_id": db_n,
-                "token": _resolve_secret(env, f"NOTION_TOKEN_{slot}") or token0,
-                "name_override": _resolve_secret(env, f"KIDSNOTE_CHILD_NAME_{slot}"),
-            })
-        if len(notion_slots) > 1:
-            _LOGGER.info(
-                "Multi-child mode: %d Notion DB slots detected",
-                len(notion_slots),
-            )
-        # For backward compatibility the original single-mirror path below
-        # uses the first slot. Multi-child loop wraps this same logic per
-        # slot further down.
         mirror = NotionMirror(token=token0, database_id=db_id0)
         # Master switch: propagate to the mirror so per-alimnota callouts
         # (요약 / 자녀일기 / 부모편지) are skipped during publishing.
@@ -756,42 +716,34 @@ def main(argv: list[str] | None = None) -> int:
                 "the 4 LLM dashboards will all be skipped (plain backup + "
                 "statistical dashboards only)."
             )
-        try:
-            page_map = mirror.existing_report_page_map()
-            if args.force_refresh:
-                _LOGGER.info(
-                    "Notion DB: --force-refresh active, %d existing pages will be "
-                    "archived + re-published", len(page_map),
-                )
-                # Empty skip_ids so every report gets re-published.
-            else:
-                skip_ids = set(page_map.keys())
-                _LOGGER.info(
-                    "Notion DB: %d existing report pages will be skipped", len(skip_ids),
-                )
-        except Exception as e:
-            sys.exit(f"Notion DB query failed: {e}")
-
     # ---- enumerate child + reports -----
     children = _list_children(sess)
-    # ALWAYS print the full child roster so operators can self-diagnose
-    # multi-child accounts. Previously the only log line was "fetched N
-    # reports for child id=...", which silently swallowed the selection.
+    # Report only the child count. This workflow may run in a public fork,
+    # so names and KidsNote IDs must not appear in Action logs.
     if children:
-        _LOGGER.info(
-            "Account has %d child(ren): %s",
-            len(children),
-            ", ".join(f"#{i + 1} id={c.get('id')} name={c.get('name')}"
-                      for i, c in enumerate(children)),
-        )
+        _LOGGER.info("Account has %d child(ren).", len(children))
     # Resolve which child to mirror. CLI flag wins over env var so a manual
     # workflow run can override the repo-secret default without editing it.
     child_name = args.child_name or _resolve_secret(env, "KIDSNOTE_CHILD_NAME")
     target = _pick_child(children, args.child_id, child_name, args.child_index)
-    _LOGGER.info(
-        "Selected child: id=%s name=%s (override with --child-id / --child-name / KIDSNOTE_CHILD_NAME)",
-        target.get("id"), target.get("name"),
-    )
+    _LOGGER.info("Selected one child for this sync pass.")
+
+    if mirror is not None:
+        mirror.set_child_name(target.get("name"))
+        try:
+            page_map = mirror.existing_report_page_map()
+            if args.force_refresh:
+                _LOGGER.info(
+                    "Notion DB: --force-refresh active, %d existing child/type pages will be "
+                    "archived + re-published", len(page_map),
+                )
+            else:
+                skip_ids = set(page_map.keys())
+                _LOGGER.info(
+                    "Notion DB: %d existing child/type pages will be skipped", len(skip_ids),
+                )
+        except Exception as e:
+            sys.exit(f"Notion DB query failed: {e}")
 
     reports = _list_reports(sess, int(target["id"]))
     if args.monthly_sample:
@@ -809,8 +761,7 @@ def main(argv: list[str] | None = None) -> int:
                      len(reports))
     elif args.limit:
         reports = reports[: args.limit]
-    _LOGGER.info("fetched %d reports for child id=%s",
-                 len(reports), target.get("id"))
+    _LOGGER.info("fetched %d reports for selected child", len(reports))
 
     # Enrich reports with detail API in one pass — both the publish step and
     # the dashboard stats need fields that only the detail endpoint exposes
@@ -853,10 +804,32 @@ def main(argv: list[str] | None = None) -> int:
         items: list[dict[str, Any]],
         publish_fn: Any,
         kind_label: str,
+        item_type: str,
     ) -> None:
         # `publish_fn` is mirror.publish_notice / publish_album / publish_menu.
-        # Dedup against the same skip_ids set (Report ID is shared column).
-        to_pub = [x for x in items if int(x.get("id", 0)) not in skip_ids]
+        # Child-specific rows use (child, type, KidsNote ID); center notices
+        # are shared once under `공통`, while class notices follow this child.
+        keys = {
+            id(x): (
+                "공통" if item_type == "notice" and x.get("is_center_notice", True)
+                else mirror.child_name,
+                item_type,
+                int(x.get("id", 0)),
+            )
+            for x in items
+        }
+        def _already_saved(item: dict[str, Any]) -> bool:
+            key = keys[id(item)]
+            if key in skip_ids:
+                return True
+            # Old untagged notices were backfilled as `공통`. Keep them
+            # deduplicated when the API now identifies them as class notices.
+            return (
+                item_type == "notice"
+                and ("공통", "notice", key[2]) in skip_ids
+            )
+
+        to_pub = [x for x in items if not _already_saved(x)]
         already = len(items) - len(to_pub)
         total = len(to_pub)
         _LOGGER.info(
@@ -883,8 +856,19 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 # --force-refresh: archive prior version (if any) so the
                 # new prompt-style callouts replace the old ones.
-                if args.force_refresh and xid in page_map:
-                    mirror.archive_by_report_id(xid, page_map)
+                record_key = keys[id(x)]
+                archive_key = record_key
+                if (
+                    args.force_refresh
+                    and archive_key not in page_map
+                    and item_type == "notice"
+                    and ("공통", "notice", xid) in page_map
+                ):
+                    archive_key = ("공통", "notice", xid)
+                if args.force_refresh and archive_key in page_map:
+                    mirror.archive_by_report_id(
+                        xid, page_map, child_name=archive_key[0], item_type=item_type,
+                    )
                 res = publish_fn(x, sess)
                 publish_results.append(res)
                 pub += 1
@@ -900,14 +884,14 @@ def main(argv: list[str] | None = None) -> int:
                     parts.append(f"file={res['files_uploaded']}/{file_tot}")
                 attach_str = (" " + " ".join(parts)) if parts else ""
                 _LOGGER.info(
-                    "%s %5.1f%% (%d/%d) | Notion +1 id=%d%s",
-                    kind_label, pct, idx, total, xid, attach_str,
+                    "%s %5.1f%% (%d/%d) | Notion +1%s",
+                    kind_label, pct, idx, total, attach_str,
                 )
             except Exception as e:
                 fail += 1
                 _LOGGER.warning(
-                    "%s %5.1f%% (%d/%d) | Notion FAILED id=%d: %s",
-                    kind_label, pct, idx, total, xid, e,
+                    "%s %5.1f%% (%d/%d) | Notion FAILED: %s",
+                    kind_label, pct, idx, total, e,
                 )
         _LOGGER.info(
             "%s mirror DONE: %d new pages, %d already existed, %d failed",
@@ -957,7 +941,7 @@ def main(argv: list[str] | None = None) -> int:
             notices = _list_notices(sess, int(center_id))
             if args.limit:
                 notices = notices[: args.limit]
-            _LOGGER.info("fetched %d notices for center id=%s", len(notices), center_id)
+            _LOGGER.info("fetched %d notices for the active center", len(notices))
         except Exception as e:
             _LOGGER.warning("notice fetch failed: %s", e)
     if mirror is not None and not args.no_albums:
@@ -965,7 +949,7 @@ def main(argv: list[str] | None = None) -> int:
             albums = _list_albums(sess, int(target["id"]))
             if args.limit:
                 albums = albums[: args.limit]
-            _LOGGER.info("fetched %d albums for child id=%s", len(albums), target["id"])
+            _LOGGER.info("fetched %d albums for selected child", len(albums))
         except Exception as e:
             _LOGGER.warning("album fetch failed: %s", e)
 
@@ -1039,11 +1023,11 @@ def main(argv: list[str] | None = None) -> int:
             # so albums end up on top inside each year, alimnotas in the
             # middle, notices at the bottom.
             if yr_notices:
-                _publish_batch(yr_notices, mirror.publish_notice, f"Notice {_year}")
+                _publish_batch(yr_notices, mirror.publish_notice, f"Notice {_year}", "notice")
             if yr_reports:
-                _publish_batch(yr_reports, _publish_report, f"Report {_year}")
+                _publish_batch(yr_reports, _publish_report, f"Report {_year}", "report")
             if yr_albums:
-                _publish_batch(yr_albums, mirror.publish_album, f"Album {_year}")
+                _publish_batch(yr_albums, mirror.publish_album, f"Album {_year}", "album")
 
     # ---- Daily menus are NOT published as standalone pages.
     # ---- Same-day menus are inlined into the matching report (above).
