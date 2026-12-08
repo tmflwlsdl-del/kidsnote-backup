@@ -914,7 +914,9 @@ class NotionMirror:
                         patch = self.session.patch(
                             f"{NOTION_API}/pages/{page['id']}",
                             headers=self._headers(),
-                            json={self._prop_child: {"select": {"name": child_value}}},
+                            json={"properties": {
+                                self._prop_child: {"select": {"name": child_value}}
+                            }},
                             timeout=self.timeout,
                         )
                         patch.raise_for_status()
