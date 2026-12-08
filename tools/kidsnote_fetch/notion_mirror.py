@@ -601,7 +601,7 @@ ACTIVITY_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
 # right *type*.
 TITLE_NAME_CANDIDATES = ("Name", "이름", "제목")
 REPORT_ID_NAME_CANDIDATES = (
-    "Report ID", "리포트 ID", "리포트id", "report_id", "보고서 ID",
+    "키즈노트 ID", "KidsNote ID", "Report ID", "리포트 ID", "리포트id", "report_id", "보고서 ID",
     # Add casual short forms operators tend to type when reading the
     # Quick Start guide: 번호 / 숫자. Without these the fallback
     # "first Number property" path eventually catches it, but the
@@ -886,9 +886,21 @@ class NotionMirror:
                     rid_int = int(rid)
                 except (TypeError, ValueError):
                     continue
-                # Skip sentinels (-1..-7) so force-refresh of regular
-                # reports never archives the dashboards.
+                # Shared system pages use `공통`; regular content uses the
+                # child/type/ID key below. Keep dashboards out of force-refresh.
                 if rid_int < 0:
+                    child_prop = props.get(self._prop_child) or {}
+                    child_value = (child_prop.get("select") or {}).get("name") or ""
+                    if not child_value:
+                        patch = self.session.patch(
+                            f"{NOTION_API}/pages/{page['id']}",
+                            headers=self._headers(),
+                            json={"properties": {
+                                self._prop_child: {"select": {"name": "공통"}}
+                            }},
+                            timeout=self.timeout,
+                        )
+                        patch.raise_for_status()
                     continue
                 title_prop = props.get(self._prop_title or "") or {}
                 title_parts = title_prop.get("title") or []
@@ -3148,6 +3160,7 @@ class NotionMirror:
                 "title": [{"text": {"content": self._dashboard_title(self.DASHBOARD_TITLE)}}],
             },
             self._prop_report_id: {"number": self.DASHBOARD_REPORT_ID},
+            self._prop_child: {"select": {"name": "공통"}},
         }
         if self._prop_date:
             properties[self._prop_date] = {
@@ -3375,6 +3388,7 @@ class NotionMirror:
                 "title": [{"text": {"content": self._dashboard_title(self.NUTRITION_TITLE)}}],
             },
             self._prop_report_id: {"number": self.NUTRITION_REPORT_ID},
+            self._prop_child: {"select": {"name": "공통"}},
         }
         if self._prop_date:
             properties[self._prop_date] = {
@@ -3505,6 +3519,7 @@ class NotionMirror:
         props: dict[str, Any] = {
             self._prop_title: {"title": [{"text": {"content": title[:200]}}]},
             self._prop_report_id: {"number": report_id},
+            self._prop_child: {"select": {"name": "공통"}},
         }
         if self._prop_date:
             props[self._prop_date] = {
